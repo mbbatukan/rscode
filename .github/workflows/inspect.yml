@@ -1,0 +1,74 @@
+name: Inspect RSCode Files on macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_url:
+        description: "Direct URL to RSCode darwin-x64 zip"
+        required: true
+        default: "https://github.com/rokartur/rscode/releases/download/v1.150.0.1/RSCode-1.150.0.1-darwin-x64.zip"
+        type: string
+
+jobs:
+  inspect-rscode:
+    runs-on: macos-15-intel
+    steps:
+      - name: Download and extract archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/extracted" "$RUNNER_TEMP/snapshots"
+          curl -fsSL "${{ inputs.release_url }}" -o "$RUNNER_TEMP/rscode.zip"
+          ditto -xk "$RUNNER_TEMP/rscode.zip" "$RUNNER_TEMP/extracted"
+
+          echo "=== Extracted Bundle Structure ==="
+          find "$RUNNER_TEMP/extracted" -maxdepth 3
+
+      - name: Launch app and compare before-and-after file snapshots
+        run: |
+          APP_PATH=$(find "$RUNNER_TEMP/extracted" -maxdepth 2 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "No .app bundle found in archive."
+            exit 1
+          fi
+
+          # Strip quarantine flag so headless macOS does not block launch
+          xattr -dr com.apple.quarantine "$APP_PATH" || true
+
+          BEFORE_FILE="$RUNNER_TEMP/snapshots/before.txt"
+          AFTER_FILE="$RUNNER_TEMP/snapshots/after.txt"
+          APP_LOG="$RUNNER_TEMP/rscode-launch.log"
+
+          # Snapshot paths across broader locations before launch
+          find /Users /Library /tmp /usr/local \
+            -path "$RUNNER_TEMP" -prune -o \
+            -path "$RUNNER_TEMP/*" -prune -o \
+            -path "/Users/*/Library/Caches/com.apple.*" -prune -o \
+            -path "/Library/Caches/com.apple.*" -prune -o \
+            -print 2>/dev/null | LC_ALL=C sort -u > "$BEFORE_FILE"
+
+          # Launch app and capture any stdout/stderr output
+          open -n "$APP_PATH" >"$APP_LOG" 2>&1 || true
+          sleep 25
+
+          # Stop main app and any lingering child processes matching the app name
+          APP_BASENAME=$(basename "$APP_PATH" .app)
+          pkill -f "$APP_BASENAME" || true
+          sleep 3
+
+          # Snapshot paths after launch and diff against baseline
+          find /Users /Library /tmp /usr/local \
+            -path "$RUNNER_TEMP" -prune -o \
+            -path "$RUNNER_TEMP/*" -prune -o \
+            -path "/Users/*/Library/Caches/com.apple.*" -prune -o \
+            -path "/Library/Caches/com.apple.*" -prune -o \
+            -print 2>/dev/null | LC_ALL=C sort -u > "$AFTER_FILE"
+
+          echo "=== New paths created after launch ==="
+          comm -13 "$BEFORE_FILE" "$AFTER_FILE" || true
+
+          echo "=== Removed paths after launch ==="
+          comm -23 "$BEFORE_FILE" "$AFTER_FILE" || true
+
+          if [ -s "$APP_LOG" ]; then
+            echo "=== Launch stdout/stderr ==="
+            cat "$APP_LOG"
+          fi
